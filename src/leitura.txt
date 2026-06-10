@@ -1,0 +1,228 @@
+#include <Arduino.h>
+#include "esp_adc_cal.h"
+
+// --- CALIBRACAO DO ADC ---
+esp_adc_cal_characteristics_t *adc_chars;
+
+// --- DEFINICOES DE PINAGEM E PERIFERICOS ---
+#define ENCODER_A_PIN 33
+#define PULSOS_POR_ROTACAO 1024
+const int ACS_PIN = 27;
+const int PWM_PIN = 17;
+
+// Canal e resolucao para o PWM do LEDC
+const int PWM_FREQ = 5000;
+const int PWM_CHANNEL = 0;
+const int PWM_RESOLUTION = 8;
+const int MAX_DUTY = (1 << PWM_RESOLUTION) - 1;
+
+// --- PARAMETROS DO MOTOR E GANHOS DO MATALB ---
+const double V_NOMINAL = 112.0;
+const double I_NOMINAL = 0.56;
+const double R_a = 4.1795;
+const double L_a = 5.77e-3;
+const double B = 7.45e-5;
+const double J = 1.676e-4;
+const double C = 0.121;
+
+// Ganhos do controlador de corrente
+const double wcc = 2 * PI * 5000 / 20;
+const double kpc = L_a * wcc;
+const double kic = R_a * wcc;
+
+// Ganhos do controlador de velocidade
+const double wcs = wcc / 5;
+const double kps = (J * wcs) / C;
+const double kis = (J * wcs * wcs) / (5 * C);
+
+// --- VARIAVEIS DE ESTADO DOS CONTROLADORES ---
+double e_sum_current = 0.0;
+double e_sum_speed = 0.0;
+double Ia_ref = 0.0;
+double Va_ref = 0.0;
+
+// --- VARIAVEIS DE MEDIDA E TEMPO ---
+double setpoint_Wm_rpm = 6000.0; // Velocidade de referencia em RPM
+double Wm_measured_rads = 0.0;
+double Ia_measured = 0.0;
+double Ea_feedforward = 0.0;
+
+volatile uint32_t pulsos_encoder = 0;
+unsigned long tempo_amostragem_encoder = 0;
+unsigned long tempo_amostragem_corrente = 0;
+const unsigned long INTERVALO_MONITORAMENTO_ENCODER = 1000;
+const unsigned long INTERVALO_MONITORAMENTO_CORRENTE = 500;
+const unsigned long INTERVALO_CONTROLE = 1; // 1 ms para o loop de controle
+
+unsigned long ultimo_tempo_controle = 0;
+
+// --- VARIAVEIS DO FILTRO DE MEDIA MOVEL ---
+const int numReadings = 50;
+float readings[numReadings], total;
+int readIndex = 0;
+const float Vref = 2.5;
+const float sensitivity = 0.185;
+
+// ======== ROTINAS DE LEITURA =========
+
+// Interrupcao do encoder para contar pulsos
+void IRAM_ATTR contarPulsos() {
+  pulsos_encoder++;
+}
+
+// Filtro para suavizar a leitura de corrente
+float filtroMediamovel(float newValue) {
+  total = total - readings[readIndex];
+  readings[readIndex] = newValue;
+  total = total + readings[readIndex];
+  readIndex = readIndex + 1;
+  if (readIndex >= numReadings) readIndex = 0;
+  return (float)total / numReadings;
+}
+
+// Funcao de leitura de corrente do ACS712
+float lerCorrente() {
+  const int samples = 30;
+  long soma = 0;
+  unsigned long inicio = millis();
+  int coletadas = 0;
+  while (coletadas < samples && (millis() - inicio) < 40) {
+    soma += analogRead(ACS_PIN);
+    coletadas++;
+  }
+  if (coletadas == 0) return 0;
+  float adcValor = soma / (float)coletadas;
+  uint32_t tensao_mV = esp_adc_cal_raw_to_voltage(adcValor, adc_chars);
+  float tensao = tensao_mV / 1000.0;
+  float corrente = (tensao - Vref) / sensitivity;
+  float correnteFiltrada = -(filtroMediamovel(corrente)) - 0.583; // O offset deve ser ajustado para o seu sensor
+  return correnteFiltrada;
+}
+
+// ======== FUNCOES DE CONVERSAO ========
+double rpm_to_rads(double rpm) {
+  return rpm * 2 * PI / 60.0;
+}
+
+double rads_to_rpm(double rads) {
+  return rads * 60.0 / (2 * PI);
+}
+
+// ======== FUNCAO PRINCIPAL DE CONTROLE ========
+void update_control() {
+  // Calculo do tempo de amostragem (DT) em segundos
+  unsigned long current_time = millis();
+  double dt = (current_time - ultimo_tempo_controle) / 1000.0;
+  ultimo_tempo_controle = current_time;
+
+  // 1. LEITURA E FILTRAGEM (da sua rotina)
+  Ia_measured = lerCorrente();
+  // NOTA: A velocidade e' atualizada na rotina de monitoramento. Usaremos o ultimo valor calculado.
+
+  // 2. CONTROLADOR DE VELOCIDADE (MALHA EXTERNA)
+  double e_speed = rpm_to_rads(setpoint_Wm_rpm) - Wm_measured_rads;
+  double p_speed = kps * e_speed;
+  e_sum_speed += kis * e_speed * dt;
+  
+  // Anti-windup
+  double max_ia_ref = 1.0;
+  if (e_sum_speed > max_ia_ref) e_sum_speed = max_ia_ref;
+  else if (e_sum_speed < -max_ia_ref) e_sum_speed = -max_ia_ref;
+  
+  Ia_ref = p_speed + e_sum_speed;
+  
+  // 3. CONTROLADOR DE CORRENTE (MALHA INTERNA)
+  double e_current = Ia_ref - Ia_measured;
+  double p_current = kpc * e_current;
+  e_sum_current += kic * e_current * dt;
+  
+  // Anti-windup
+  double max_va_ref = V_NOMINAL;
+  if (e_sum_current > max_va_ref) e_sum_current = max_va_ref;
+  else if (e_sum_current < -max_va_ref) e_sum_current = -max_va_ref;
+  
+  // Feedforward
+  Ea_feedforward = C * Wm_measured_rads;
+  
+  Va_ref = p_current + e_sum_current + Ea_feedforward;
+
+  // 4. SATURACAO E CONVERSAO PARA PWM
+  double Va_saturated = Va_ref;
+  if (Va_saturated > V_NOMINAL) Va_saturated = V_NOMINAL;
+  else if (Va_saturated < -V_NOMINAL) Va_saturated = -V_NOMINAL;
+  
+  int duty_cycle = map(Va_saturated, -V_NOMINAL, V_NOMINAL, 0, MAX_DUTY);
+  
+  // 5. ATUACAO DO PWM
+  ledcWrite(PWM_CHANNEL, duty_cycle);
+}
+
+// ======== SETUP =========
+void setup() {
+  Serial.begin(115200);
+  
+  // Configura a saida PWM
+  ledcSetup(PWM_CHANNEL, PWM_FREQ, PWM_RESOLUTION);
+  ledcAttachPin(PWM_PIN, PWM_CHANNEL);
+  
+  // Configura os pinos de entrada
+  pinMode(ENCODER_A_PIN, INPUT);
+  pinMode(ACS_PIN, INPUT);
+  
+  // Calibracao do ADC
+  analogReadResolution(12);
+  analogSetPinAttenuation(ACS_PIN, ADC_11db);
+  adc_chars = (esp_adc_cal_characteristics_t *)calloc(1, sizeof(esp_adc_cal_characteristics_t));
+  esp_adc_cal_characterize(ADC_UNIT_2, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, adc_chars);
+  
+  // Anexa a interrupcao do encoder
+  attachInterrupt(digitalPinToInterrupt(ENCODER_A_PIN), contarPulsos, RISING);
+  
+  // Inicializa os tempos
+  tempo_amostragem_encoder = millis();
+  tempo_amostragem_corrente = millis();
+  ultimo_tempo_controle = millis();
+
+  // Inicializa o filtro de media movel
+  for (int i = 0; i < numReadings; i++) {
+    readings[i] = 0;
+  }
+  total = 0;
+  readIndex = 0;
+  
+  Serial.println("Sistema de Controle do Motor CC Iniciado!");
+}
+
+// ======== LOOP PRINCIPAL =========
+void loop() {
+  unsigned long agora = millis();
+  
+  // Roda a rotina de controle a cada 1ms
+  if (agora - ultimo_tempo_controle >= INTERVALO_CONTROLE) {
+    update_control();
+  }
+
+  // Monitora e imprime a velocidade a cada 1s
+  if (agora - tempo_amostragem_encoder >= INTERVALO_MONITORAMENTO_ENCODER) {
+    tempo_amostragem_encoder = agora;
+    noInterrupts();
+    uint32_t pulsosMedidos = pulsos_encoder;
+    pulsos_encoder = 0;
+    interrupts();
+    double rpm = (pulsosMedidos * 60.0) / PULSOS_POR_ROTACAO;
+    Wm_measured_rads = rpm_to_rads(rpm); // Armazena a velocidade para o controlador
+    Serial.print("////RPM: ");
+    Serial.print(rpm, 2);
+    Serial.println(" ");
+  }
+  
+  // Monitora e imprime a corrente a cada 500ms
+  if (agora - tempo_amostragem_corrente >= INTERVALO_MONITORAMENTO_CORRENTE) {
+    tempo_amostragem_corrente = agora;
+    // A funcao lerCorrente() ja e' chamada no loop de controle, entao so' imprimimos o valor
+    Serial.print("Corrente: ");
+    Serial.print(Ia_measured, 3);
+    Serial.print(" A");
+    Serial.println();
+  }
+}

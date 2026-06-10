@@ -1,0 +1,109 @@
+clc;
+clear all;
+
+%% =======================
+%  Parâmetros do motor
+%% =======================
+V_nominal = 112;                  % Tensão nominal [V]
+I_nominal = 0.56;                 % Corrente nominal [A]
+rpm = 8650;                       % Velocidade nominal [rpm]
+R_a = 4.1795;                     % Resistência da armadura [Ohm]
+L_a = 5.77 * 10^-3;               % Indutância da armadura [H]
+B = 7.45 * 10^-5;                 % Coeficiente de atrito viscoso [N.m.s/rad]
+J = 1.676 * 10^-4;                % Momento de inércia [kg.m²]
+T = 0.0678;                       % Torque nominal [N.m]
+C = 0.121;                        % Constante de torque e f.e.m. [N.m/A ou V.s/rad]
+
+%% =======================
+%  Projeto do controlador de corrente
+%% =======================
+fc = 5000;                        % Frequência de corte [Hz]
+wcc = 2 * pi * fc / 20;           % Frequência angular [rad/s]
+kpc = L_a * wcc;                  % Ganho proporcional corrente
+kic = R_a * wcc;                  % Ganho integral corrente
+
+%% =======================
+%  Projeto do controlador de velocidade
+%% =======================
+wcs = wcc / 5;                    % Frequência angular vel [rad/s]
+kis = (J * wcs * wcs) / (5 * C);  % Ganho integral velocidade
+kps = (J * wcs) / C;              % Ganho proporcional velocidade
+
+%% =======================
+%  Discretização (Tustin)
+%% =======================
+s = tf('s');
+
+% Laço de corrente
+Ts_corr = 1/200;    % período de amostragem da corrente [s] -> 20 us (50 kHz)
+C_corr = kpc + kic/s;
+Cz_corr = c2d(C_corr, Ts_corr, 'tustin');
+
+% Laço de velocidade
+Ts_vel = 1/20;      % período de amostragem da velocidade [s] -> 0.2 ms (5 kHz)
+C_vel = kps + kis/s;
+Cz_vel = c2d(C_vel, Ts_vel, 'tustin');
+
+%% =======================
+%  Coeficientes incrementais
+%% =======================
+% Corrente
+b0_corr = kpc + (kic * Ts_corr / 2);
+b1_corr = -kpc + (kic * Ts_corr / 2);
+
+% Velocidade
+b0_vel = kps + (kis * Ts_vel / 2);
+b1_vel = -kps + (kis * Ts_vel / 2);
+
+%% =======================
+%  Resultados (impressão)
+%% =======================
+disp('--- Controlador de Corrente ---')
+Cz_corr
+fprintf('Forma incremental: u[k] = u[k-1] + b0*e[k] + b1*e[k-1]\n');
+fprintf('b0_corr = %.6f, b1_corr = %.6f\n\n', b0_corr, b1_corr);
+
+disp('--- Controlador de Velocidade ---')
+Cz_vel
+fprintf('Forma incremental: u[k] = u[k-1] + b0*e[k] + b1*e[k-1]\n');
+fprintf('b0_vel = %.6f, b1_vel = %.6f\n\n', b0_vel, b1_vel);
+
+%% =======================
+%  Modelo do motor
+%% =======================
+G_arm = 1 / (L_a*s + R_a);   % dinâmica da armadura (i/V)
+G_mech = 1 / (J*s + B);      % dinâmica mecânica (vel/T)
+G_motor = C * G_arm * G_mech; % entrada: tensão -> saída: velocidade
+
+%% =======================
+%  Malhas fechadas
+%% =======================
+% Planta sem controle
+T_open = G_motor;
+
+% Apenas malha de corrente (inner loop fechado, depois passa por ganho C e planta mecânica)
+T_inner = feedback(C_corr*G_arm,1) * C * G_mech;
+
+% Corrente + velocidade (fechando outer loop)
+T_outer = feedback(C_vel*T_inner,1);
+
+%% =======================
+%  Gráficos comparativos (corrigido)
+%% =======================
+t_final = 0.05;         % tempo total do gráfico [s]
+N = 1000;               % número de pontos do vetor de tempo
+t = linspace(0, t_final, N);
+
+% obter respostas de cada sistema no mesmo vetor de tempo
+[y_open, ~] = step(T_open, t);
+[y_inner, ~] = step(T_inner, t);
+[y_outer, ~] = step(T_outer, t);
+
+figure;
+plot(t, y_open,  'r', 'LineWidth', 1.5); hold on; grid on;
+plot(t, y_inner, 'b', 'LineWidth', 1.5);
+plot(t, y_outer, 'g', 'LineWidth', 1.5);
+legend('Planta sem controle','Controle de Corrente','Corrente + Velocidade', 'Location', 'best');
+title('Comparação da Resposta do Motor CC');
+xlabel('Tempo [s]');
+ylabel('Velocidade [rad/s]');
